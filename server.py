@@ -1,0 +1,169 @@
+import os, secrets, hashlib, hmac, re, time, threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from pathlib import Path
+from flask import Flask, request, jsonify, send_from_directory, make_response
+import psycopg
+from psycopg.types.json import Jsonb
+
+app=Flask(__name__, static_folder=None)
+app.config['MAX_CONTENT_LENGTH']=16000
+BASE=Path(__file__).resolve().parent
+DB=os.environ['DATABASE_URL']
+ADMIN=os.environ['ADMIN_PASSWORD']
+if len(ADMIN)<12: raise RuntimeError('Set a strong ADMIN_PASSWORD')
+TZ=ZoneInfo('Asia/Seoul')
+def stamp(): return datetime.now(TZ).isoformat(timespec='seconds')
+def uid(): return secrets.token_hex(16)
+def digest(t): return hashlib.sha256(t.encode()).hexdigest()
+def password_hash(p,s): return hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(s),300000).hex()
+def clean(v,n=100,required=True):
+    if not isinstance(v,str) or len(v.strip())>n or (required and not v.strip()): raise ValueError('입력 내용을 확인해 주세요.')
+    return v.strip()
+def number(v,lo,hi):
+    if type(v) is not int or not lo<=v<=hi: raise ValueError('숫자 범위를 확인해 주세요.')
+    return v
+def initial(): return dict(users={},sessions={},items=[],requests=[],orders=[],settings={'visit':100,'loan':150})
+with psycopg.connect(DB) as c:
+    c.execute('CREATE TABLE IF NOT EXISTS library_state (id integer PRIMARY KEY, data jsonb NOT NULL)')
+    c.execute('INSERT INTO library_state VALUES (1,%s) ON CONFLICT DO NOTHING',(Jsonb(initial()),))
+def load(c,lock=False):
+    return c.execute('SELECT data FROM library_state WHERE id=1'+(' FOR UPDATE' if lock else '')).fetchone()[0]
+def save(c,s): c.execute('UPDATE library_state SET data=%s WHERE id=1',(Jsonb(s),))
+def fail(msg,code=400): return jsonify(error=msg),code
+def session(s,role):
+    t=digest(request.cookies.get(role+'_session',''))
+    r=s['sessions'].get(t)
+    return r['uid'] if r and r['role']==role and r['expires']>time.time() else None
+def balance(s,u):
+    return sum(r['points'] for r in s['requests'] if r['uid']==u and r['status']=='approved')-sum(r['points'] for r in s['orders'] if r['uid']==u)
+def login_response(s,role,u):
+    t=secrets.token_urlsafe(32)
+    s['sessions']={k:v for k,v in s['sessions'].items() if v['expires']>time.time()}
+    s['sessions'][digest(t)]={'uid':u,'role':role,'expires':int(time.time())+604800}
+    r=jsonify(ok=True)
+    r.set_cookie(role+'_session',t,max_age=604800,secure=True,httponly=True,samesite='Strict')
+    return r
+def public_user(s,u):
+    v=s['users'].get(u)
+    return {'login':u,'alias':v['alias']} if v else None
+def enrich(s,r):
+    return {**r,'login':r['uid'],'alias':s['users'].get(r['uid'],{}).get('alias','')}
+RATE={}; LOCK=threading.Lock()
+def rate():
+    ip=request.headers.get('X-Forwarded-For',request.remote_addr or '').split(',')[-1].strip()
+    t=time.time()
+    with LOCK:
+        if len(RATE)>5000: RATE.clear()
+        old=[x for x in RATE.get(ip,[]) if x>t-600]
+        if len(old)>=25: return False
+        RATE[ip]=old+[t]
+        return True
+@app.after_request
+def headers(r):
+    r.headers['Cache-Control']='no-store'
+    r.headers['X-Content-Type-Options']='nosniff'
+    r.headers['X-Frame-Options']='DENY'
+    r.headers['Referrer-Policy']='no-referrer'
+    return r
+@app.get('/')
+@app.get('/index.html')
+def student_page(): return send_from_directory(BASE,'index.html')
+@app.get('/admin')
+@app.get('/admin.html')
+def admin_page(): return send_from_directory(BASE,'admin.html')
+@app.get('/health')
+def health():
+    with psycopg.connect(DB) as c: c.execute('SELECT 1')
+    return jsonify(ok=True)
+@app.get('/api/student')
+def student():
+    with psycopg.connect(DB) as c: s=load(c)
+    u=session(s,'student'); user=public_user(s,u)
+    return jsonify(user=user,items=[i for i in s['items'] if i['active']],settings=s['settings'],balance=balance(s,u) if user else 0,requests=[r for r in s['requests'] if r['uid']==u] if user else [],orders=[r for r in s['orders'] if r['uid']==u] if user else [])
+@app.get('/api/admin')
+def admin():
+    with psycopg.connect(DB) as c: s=load(c)
+    if not session(s,'admin'): return fail('관리자 로그인이 필요합니다.',401)
+    return jsonify(items=s['items'],settings=s['settings'],requests=[enrich(s,r) for r in s['requests']],orders=[enrich(s,r) for r in s['orders']])
+@app.post('/api/<path:action>')
+def change(action):
+    if request.headers.get('X-Library-Request')!='1' or request.headers.get('Sec-Fetch-Site')=='cross-site': return fail('허용되지 않은 요청입니다.',403)
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict): return fail('잘못된 요청입니다.')
+    try:
+        with psycopg.connect(DB) as c:
+            s=load(c,True)
+            role='admin' if action.startswith('admin/') else 'student'
+            u=session(s,role)
+            if action in ('signup','login','admin/login'):
+                if not rate(): return fail('로그인 시도가 너무 많습니다.',429)
+                p=clean(d.get('password'),128)
+                if role=='admin':
+                    if not hmac.compare_digest(p.encode(),ADMIN.encode()): return fail('관리자 비밀번호가 다릅니다.',401)
+                    u='admin'
+                else:
+                    u=clean(d.get('login'),30).lower()
+                    if not re.fullmatch(r'[a-z0-9_-]{3,30}',u): raise ValueError('아이디는 영문·숫자 3~30자로 입력하세요.')
+                    if action=='signup':
+                        if len(p)<8: raise ValueError('비밀번호는 8자 이상이어야 합니다.')
+                        if u in s['users']: return fail('이미 등록된 아이디입니다.',409)
+                        if len(s['users'])>=500: return fail('시범 운영 가입 인원이 초과되었습니다.',409)
+                        salt=secrets.token_hex(16)
+                        s['users'][u]={'alias':clean(d.get('alias'),24),'salt':salt,'hash':password_hash(p,salt)}
+                    else:
+                        v=s['users'].get(u)
+                        if not v or not hmac.compare_digest(password_hash(p,v['salt']),v['hash']): return fail('아이디 또는 비밀번호가 다릅니다.',401)
+                r=login_response(s,role,u)
+                save(c,s)
+                return r
+            if not u: return fail('로그인이 필요합니다.',401)
+            if action in ('logout','admin/logout'):
+                s['sessions'].pop(digest(request.cookies.get(role+'_session','')),None)
+                save(c,s); r=jsonify(ok=True); r.delete_cookie(role+'_session',secure=True,httponly=True,samesite='Strict'); return r
+            if action=='request':
+                k=d.get('kind'); item=''; note=clean(d.get('note',''),500,k=='loan')
+                if k in ('visit','loan'): title='도서관 출석' if k=='visit' else '도서 대출'; points=s['settings'][k]
+                elif k=='event':
+                    item=clean(d.get('item'),64)
+                    it=next((i for i in s['items'] if i['id']==item and i['kind']=='event' and i['active']),None)
+                    if not it: raise ValueError('신청 가능한 이벤트가 아닙니다.')
+                    title,points=it['title'],it['points']
+                else: raise ValueError('인증 유형이 올바르지 않습니다.')
+                day=stamp()[:10]
+                if any(r['uid']==u and r['kind']==k and r['item']==item and r['status']!='rejected' and (k=='event' or r['day']==day) for r in s['requests']): return fail('이미 신청했습니다.',409)
+                s['requests'].insert(0,dict(id=uid(),uid=u,kind=k,item=item,title=title,note=note,points=points,day=day,created=stamp(),status='pending',response=''))
+            elif action=='redeem':
+                it=next((i for i in s['items'] if i['id']==d.get('id') and i['kind']=='reward' and i['active']),None)
+                if not it or it['stock']==0: raise ValueError('구매할 수 없는 상품입니다.')
+                if balance(s,u)<it['points']: raise ValueError('포인트가 부족합니다.')
+                s['orders'].insert(0,dict(id=uid(),uid=u,item=it['id'],title=it['title'],points=it['points'],created=stamp(),status='pending'))
+                if it['stock']>0: it['stock']-=1
+            elif action=='admin/save':
+                k=d.get('kind')
+                if k not in ('event','popular','new','reward'): raise ValueError('항목 유형을 확인해 주세요.')
+                it=dict(kind=k,title=clean(d.get('title'),100),description=clean(d.get('description',''),800,False),detail=clean(d.get('detail',''),100,False),points=number(d.get('points'),1,100000) if k in ('event','reward') else 0,stock=number(d.get('stock'),-1,100000) if k=='reward' else -1,active=int(d.get('active') is True))
+                if d.get('id'):
+                    old=next((i for i in s['items'] if i['id']==d['id'] and i['kind']==k),None)
+                    if not old: raise ValueError('등록 항목을 찾을 수 없습니다.')
+                    old.update(it)
+                else: s['items'].insert(0,dict(id=uid(),**it))
+            elif action=='admin/review':
+                status=d.get('status')
+                if status not in ('approved','rejected'): raise ValueError('처리 상태를 확인해 주세요.')
+                r=next((r for r in s['requests'] if r['id']==d.get('id') and r['status']=='pending'),None)
+                if not r: raise ValueError('이미 처리되었거나 없는 신청입니다.')
+                r.update(status=status,response=clean(d.get('response',''),200,False),reviewed=stamp())
+            elif action=='admin/fulfill':
+                o=next((o for o in s['orders'] if o['id']==d.get('id') and o['status']=='pending'),None)
+                if not o: raise ValueError('이미 처리된 구매입니다.')
+                o['status']='fulfilled'
+            elif action=='admin/settings':
+                s['settings']={k:number(d.get(k),1,100000) for k in ('visit','loan')}
+            else: return fail('페이지를 찾을 수 없습니다.',404)
+            save(c,s)
+            return jsonify(ok=True)
+    except (ValueError,TypeError) as e: return fail(str(e) or '입력값을 확인해 주세요.')
+    except Exception:
+        app.logger.exception('Library operation failed')
+        return fail('서버 오류가 발생했습니다.',500)
