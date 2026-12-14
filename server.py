@@ -5,6 +5,11 @@ from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory, make_response, Response
 import psycopg
 from psycopg.types.json import Jsonb
+from io import BytesIO
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pillow_heif import register_heif_opener
+register_heif_opener()
+Image.MAX_IMAGE_PIXELS=40000000
 
 app=Flask(__name__, static_folder=None)
 app.config['MAX_CONTENT_LENGTH']=16000
@@ -217,11 +222,43 @@ def cover_bytes(value):
         raise ValueError('JPEG 사진만 등록할 수 있습니다.')
     return raw
 
+def normalize_cover(file):
+    try:
+        with Image.open(file.stream) as im:
+            if im.width*im.height>40000000:
+                raise ValueError('사진 해상도가 너무 큽니다. 4천만 픽셀 이하의 사진을 선택해 주세요.')
+            im.seek(0)
+            # Resize before creating any full-size RGB copy.
+            im.thumbnail((720,720))
+            im=ImageOps.exif_transpose(im)
+            rgba=im.convert('RGBA')
+            rgb=Image.new('RGB',rgba.size,'white')
+            rgb.paste(rgba,mask=rgba.getchannel('A'))
+            for size in (720,540,360,240):
+                rgb.thumbnail((size,size))
+                for quality in (85,70,55,40):
+                    out=BytesIO()
+                    rgb.save(out,format='JPEG',quality=quality,optimize=True)
+                    if out.tell()<=122880: return out.getvalue()
+        raise ValueError('사진을 압축할 수 없습니다.')
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, SyntaxError):
+        raise ValueError('사진 파일을 읽을 수 없습니다. 손상되었거나 지원하지 않는 형식입니다.')
+
 @app.post('/api/<path:action>')
 def change(action):
     if request.headers.get('X-Library-Request')!='1' or request.headers.get('Sec-Fetch-Site')=='cross-site': return fail('허용되지 않은 요청입니다.',403)
-    if action=='admin/save': request.max_content_length=180000
-    d=request.get_json(silent=True)
+    upload=None
+    if action=='admin/save' and request.mimetype=='multipart/form-data':
+        request.max_content_length=26*1024*1024
+        import json
+        try:
+            d=json.loads(request.form.get('data','{}'))
+        except (ValueError,TypeError):
+            return fail('잘못된 요청입니다.')
+        upload=request.files.get('cover_file')
+    else:
+        if action=='admin/save': request.max_content_length=180000
+        d=request.get_json(silent=True)
     if not isinstance(d,dict): return fail('잘못된 요청입니다.')
     try:
         with psycopg.connect(DB) as c:
@@ -283,8 +320,8 @@ def change(action):
                     old=dict(id=uid(),**it)
                     s['items'].insert(0,old)
                 if k in ('popular','new'):
-                    if d.get('cover_data'):
-                        raw=cover_bytes(d['cover_data'])
+                    if upload or d.get('cover_data'):
+                        raw=normalize_cover(upload) if upload else cover_bytes(d['cover_data'])
                         # Keep cover storage bounded on the free plan.
                         total=c.execute('SELECT COALESCE(SUM(octet_length(image)),0) FROM public.library_book_covers WHERE item_id<>%s',(old['id'],)).fetchone()[0]
                         if total+len(raw)>40*1024*1024: raise ValueError('표지 저장 공간이 부족합니다. 사용하지 않는 사진을 삭제해 주세요.')
@@ -294,6 +331,15 @@ def change(action):
                     elif d.get('remove_cover') is True:
                         c.execute('DELETE FROM public.library_book_covers WHERE item_id=%s',(old['id'],))
                         old.pop('cover_version',None)
+            elif action in ('admin/book/visibility','admin/book/delete'):
+                book=next((i for i in s['items'] if i['id']==d.get('id') and i['kind'] in ('popular','new')),None)
+                if not book: return fail('등록된 도서를 찾을 수 없습니다.',404)
+                if action=='admin/book/delete':
+                    c.execute('DELETE FROM public.library_book_covers WHERE item_id=%s',(book['id'],))
+                    s['items'].remove(book)
+                else:
+                    if type(d.get('active')) is not bool: raise ValueError('공개 상태를 확인해 주세요.')
+                    book['active']=int(d['active'])
             elif action=='admin/review':
                 status=d.get('status')
                 if status not in ('approved','rejected'): raise ValueError('처리 상태를 확인해 주세요.')
