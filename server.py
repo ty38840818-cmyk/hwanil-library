@@ -1,8 +1,8 @@
-import os, secrets, hashlib, hmac, re, time, threading
+import os, secrets, hashlib, hmac, re, time, threading, base64, binascii
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from flask import Flask, request, jsonify, send_from_directory, make_response
+from flask import Flask, request, jsonify, send_from_directory, make_response, Response
 import psycopg
 from psycopg.types.json import Jsonb
 
@@ -193,9 +193,34 @@ def admin():
     with psycopg.connect(DB) as c: s=load(c)
     if not session(s,'admin'): return fail('관리자 로그인이 필요합니다.',401)
     return jsonify(items=s['items'],settings=s['settings'],requests=[enrich(s,r) for r in s['requests']],orders=[enrich(s,r) for r in s['orders']])
+@app.get('/book-cover/<item_id>/<version>')
+def book_cover(item_id,version):
+    if not re.fullmatch(r'[0-9a-f]{32}',item_id) or not re.fullmatch(r'[0-9a-f]{32}',version):
+        return fail('사진을 찾을 수 없습니다.',404)
+    with psycopg.connect(DB) as c:
+        s=load(c)
+        item=next((i for i in s['items'] if i['id']==item_id and i['kind'] in ('popular','new') and i.get('cover_version')==version),None)
+        if not item or (not item['active'] and not session(s,'admin')):
+            return fail('사진을 찾을 수 없습니다.',404)
+        row=c.execute('SELECT image FROM public.library_book_covers WHERE item_id=%s AND version=%s',(item_id,version)).fetchone()
+        if not row: return fail('사진을 찾을 수 없습니다.',404)
+        return Response(bytes(row[0]),mimetype='image/jpeg')
+
+def cover_bytes(value):
+    if not isinstance(value,str) or len(value)>163840:
+        raise ValueError('사진 용량이 너무 큽니다.')
+    try:
+        raw=base64.b64decode(value,validate=True)
+    except (ValueError,binascii.Error):
+        raise ValueError('사진 형식을 확인해 주세요.')
+    if not 4<=len(raw)<=122880 or not raw.startswith(bytes.fromhex('ffd8ff')) or not raw.endswith(bytes.fromhex('ffd9')):
+        raise ValueError('JPEG 사진만 등록할 수 있습니다.')
+    return raw
+
 @app.post('/api/<path:action>')
 def change(action):
     if request.headers.get('X-Library-Request')!='1' or request.headers.get('Sec-Fetch-Site')=='cross-site': return fail('허용되지 않은 요청입니다.',403)
+    if action=='admin/save': request.max_content_length=180000
     d=request.get_json(silent=True)
     if not isinstance(d,dict): return fail('잘못된 요청입니다.')
     try:
@@ -254,7 +279,21 @@ def change(action):
                     old=next((i for i in s['items'] if i['id']==d['id'] and i['kind']==k),None)
                     if not old: raise ValueError('등록 항목을 찾을 수 없습니다.')
                     old.update(it)
-                else: s['items'].insert(0,dict(id=uid(),**it))
+                else:
+                    old=dict(id=uid(),**it)
+                    s['items'].insert(0,old)
+                if k in ('popular','new'):
+                    if d.get('cover_data'):
+                        raw=cover_bytes(d['cover_data'])
+                        # Keep cover storage bounded on the free plan.
+                        total=c.execute('SELECT COALESCE(SUM(octet_length(image)),0) FROM public.library_book_covers WHERE item_id<>%s',(old['id'],)).fetchone()[0]
+                        if total+len(raw)>40*1024*1024: raise ValueError('표지 저장 공간이 부족합니다. 사용하지 않는 사진을 삭제해 주세요.')
+                        version=uid()
+                        c.execute('INSERT INTO public.library_book_covers(item_id,version,image) VALUES (%s,%s,%s) ON CONFLICT(item_id) DO UPDATE SET version=EXCLUDED.version,image=EXCLUDED.image',(old['id'],version,raw))
+                        old['cover_version']=version
+                    elif d.get('remove_cover') is True:
+                        c.execute('DELETE FROM public.library_book_covers WHERE item_id=%s',(old['id'],))
+                        old.pop('cover_version',None)
             elif action=='admin/review':
                 status=d.get('status')
                 if status not in ('approved','rejected'): raise ValueError('처리 상태를 확인해 주세요.')
