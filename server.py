@@ -57,9 +57,7 @@ def ensure_supabase_cutover():
                 raise RuntimeError('Migration checksum mismatch')
             # Freeze the legacy copy before releasing its lock, so old workers
             # cannot acknowledge a write that would be missing from Supabase.
-            source.execute("""CREATE OR REPLACE FUNCTION public.library_legacy_readonly() RETURNS trigger LANGUAGE plpgsql AS $
-            BEGIN RAISE EXCEPTION 'Library database migrated'; END;
-            $""")
+            source.execute("CREATE OR REPLACE FUNCTION public.library_legacy_readonly() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''Library database migrated''; END;'")
             source.execute("DROP TRIGGER IF EXISTS library_legacy_readonly ON public.library_state")
             source.execute("CREATE TRIGGER library_legacy_readonly BEFORE INSERT OR UPDATE OR DELETE ON public.library_state FOR EACH STATEMENT EXECUTE FUNCTION public.library_legacy_readonly()")
             target.execute("INSERT INTO public.library_state(id,data) VALUES (2,%s)",(Jsonb({'cutover':'render_to_supabase_v1','source_checksum':verified}),))
@@ -69,8 +67,9 @@ def ensure_supabase_cutover():
 if SUPABASE_PASSWORD:
     try:
         ensure_supabase_cutover()
-    except Exception:
-        # Do not print raw connection errors that might contain secrets.
+    except Exception as exc:
+        # Only log the exception class and SQLSTATE, never credentials or raw error text.
+        print('Supabase cutover diagnostic:', type(exc).__name__, getattr(exc, 'sqlstate', None), flush=True)
         raise RuntimeError('Supabase cutover failed; check connection and migration status') from None
 else:
     # Keep the original service available until the new secret is configured.
