@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 app=Flask(__name__, static_folder=None)
 app.config['MAX_CONTENT_LENGTH']=16000
 BASE=Path(__file__).resolve().parent
-DB=os.environ['DATABASE_URL']
+DB=psycopg.conninfo.make_conninfo(os.environ['SUPABASE_DATABASE_URL'], sslmode='require', connect_timeout=10)
 ADMIN=os.environ['ADMIN_PASSWORD']
 if len(ADMIN)<12: raise RuntimeError('Set a strong ADMIN_PASSWORD')
 TZ=ZoneInfo('Asia/Seoul')
@@ -24,9 +24,41 @@ def number(v,lo,hi):
     if type(v) is not int or not lo<=v<=hi: raise ValueError('숫자 범위를 확인해 주세요.')
     return v
 def initial(): return dict(users={},sessions={},items=[],requests=[],orders=[],settings={'visit':100,'loan':150})
-with psycopg.connect(DB) as c:
-    c.execute('CREATE TABLE IF NOT EXISTS library_state (id integer PRIMARY KEY, data jsonb NOT NULL)')
-    c.execute('INSERT INTO library_state VALUES (1,%s) ON CONFLICT DO NOTHING',(Jsonb(initial()),))
+# One-time, guarded cutover. Never silently fall back to the expiring database.
+# Row 2 is a private migration marker; all application data remains in row 1.
+def ensure_supabase_cutover():
+    with psycopg.connect(DB) as target:
+        target.execute("SET LOCAL lock_timeout = '15s'")
+        row=target.execute("SELECT data, md5(data::text) FROM public.library_state WHERE id=1 FOR UPDATE").fetchone()
+        if not row:
+            raise RuntimeError('Supabase state not initialized; refusing to start with empty data')
+        if target.execute("SELECT 1 FROM public.library_state WHERE id=2").fetchone():
+            return
+        # The pre-copied snapshot must not have been independently modified.
+        with psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=10) as source:
+            source.execute("SET LOCAL lock_timeout = '15s'")
+            source.execute("LOCK TABLE public.library_state IN ACCESS EXCLUSIVE MODE")
+            source_row=source.execute("SELECT data, md5(data::text) FROM public.library_state WHERE id=1").fetchone()
+            if not source_row:
+                raise RuntimeError('Original state not found')
+            if row[1] not in ('9fec68c047df47badfe057cb1e4f9775',source_row[1]):
+                raise RuntimeError('Destination data changed independently; refusing to overwrite')
+            target.execute("UPDATE public.library_state SET data=%s WHERE id=1",(Jsonb(source_row[0]),))
+            verified=target.execute("SELECT md5(data::text) FROM public.library_state WHERE id=1").fetchone()[0]
+            if verified!=source_row[1]:
+                raise RuntimeError('Migration checksum mismatch')
+            # Freeze the legacy copy before releasing its lock, so old workers
+            # cannot acknowledge a write that would be missing from Supabase.
+            source.execute("""CREATE OR REPLACE FUNCTION public.library_legacy_readonly() RETURNS trigger LANGUAGE plpgsql AS $
+            BEGIN RAISE EXCEPTION 'Library database migrated'; END;
+            $""")
+            source.execute("DROP TRIGGER IF EXISTS library_legacy_readonly ON public.library_state")
+            source.execute("CREATE TRIGGER library_legacy_readonly BEFORE INSERT OR UPDATE OR DELETE ON public.library_state FOR EACH STATEMENT EXECUTE FUNCTION public.library_legacy_readonly()")
+            target.execute("INSERT INTO public.library_state(id,data) VALUES (2,%s)",(Jsonb({'cutover':'render_to_supabase_v1','source_checksum':verified}),))
+        # Commit destination only after the old database has been frozen.
+    print('Library Supabase cutover verified', flush=True)
+
+ensure_supabase_cutover()
 def load(c,lock=False):
     return c.execute('SELECT data FROM library_state WHERE id=1'+(' FOR UPDATE' if lock else '')).fetchone()[0]
 def save(c,s): c.execute('UPDATE library_state SET data=%s WHERE id=1',(Jsonb(s),))
@@ -128,7 +160,8 @@ self.addEventListener('fetch',event=>{
 
 @app.get('/health')
 def health():
-    with psycopg.connect(DB) as c: c.execute('SELECT 1')
+    with psycopg.connect(DB) as c:
+        if not c.execute('SELECT 1 FROM public.library_state WHERE id=1').fetchone(): return fail('데이터베이스 오류',503)
     return jsonify(ok=True)
 @app.get('/api/student')
 def student():
