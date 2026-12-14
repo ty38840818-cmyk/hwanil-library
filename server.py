@@ -9,7 +9,15 @@ from psycopg.types.json import Jsonb
 app=Flask(__name__, static_folder=None)
 app.config['MAX_CONTENT_LENGTH']=16000
 BASE=Path(__file__).resolve().parent
-DB=psycopg.conninfo.make_conninfo(os.environ['SUPABASE_DATABASE_URL'], sslmode='require', connect_timeout=10)
+# Use a separate secret rather than a manually edited URL.
+SUPABASE_PASSWORD=os.environ.get('SUPABASE_DB_PASSWORD','')
+if SUPABASE_PASSWORD:
+    DB=psycopg.conninfo.make_conninfo(
+        host='aws-0-ap-south-1.pooler.supabase.com', port=5432,
+        dbname='postgres', user='postgres.hytvnzymsuasbqaiczsc',
+        password=SUPABASE_PASSWORD, sslmode='require', connect_timeout=10)
+else:
+    DB=os.environ['DATABASE_URL']
 ADMIN=os.environ['ADMIN_PASSWORD']
 if len(ADMIN)<12: raise RuntimeError('Set a strong ADMIN_PASSWORD')
 TZ=ZoneInfo('Asia/Seoul')
@@ -58,7 +66,20 @@ def ensure_supabase_cutover():
         # Commit destination only after the old database has been frozen.
     print('Library Supabase cutover verified', flush=True)
 
-ensure_supabase_cutover()
+if SUPABASE_PASSWORD:
+    try:
+        ensure_supabase_cutover()
+    except Exception:
+        # Do not print raw connection errors that might contain secrets.
+        raise RuntimeError('Supabase cutover failed; check connection and migration status') from None
+else:
+    # Keep the original service available until the new secret is configured.
+    with psycopg.connect(DB) as c:
+        if c.execute("SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='public.library_state'::regclass AND tgname='library_legacy_readonly')").fetchone()[0]:
+            raise RuntimeError('Legacy database already frozen; Supabase secret required')
+        if not c.execute("SELECT 1 FROM public.library_state WHERE id=1").fetchone():
+            raise RuntimeError('Legacy state missing')
+    print('Legacy database active; Supabase password not configured', flush=True)
 def load(c,lock=False):
     return c.execute('SELECT data FROM library_state WHERE id=1'+(' FOR UPDATE' if lock else '')).fetchone()[0]
 def save(c,s): c.execute('UPDATE library_state SET data=%s WHERE id=1',(Jsonb(s),))
