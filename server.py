@@ -72,6 +72,60 @@ def student_page(): return send_from_directory(BASE,'index.html')
 @app.get('/admin')
 @app.get('/admin.html')
 def admin_page(): return send_from_directory(BASE,'admin.html')
+# PWA assets: only the public student shell is installable.
+@app.get('/manifest.webmanifest')
+def pwa_manifest():
+    r=jsonify({
+        'id':'/', 'name':'환일고 도서관 · LIBRARY UP', 'short_name':'환일고 도서관',
+        'lang':'ko', 'start_url':'/', 'scope':'/', 'display':'standalone',
+        'theme_color':'#123b31', 'background_color':'#f6f7f3',
+        'description':'환일고 도서관 이벤트, 포인트, 인기 및 신간 도서',
+        'icons':[{'src':f'/pwa-icon-{n}.png','sizes':f'{n}x{n}','type':'image/png','purpose':'any maskable'} for n in (192,512)]
+    })
+    r.mimetype='application/manifest+json'
+    return r
+
+@app.get('/pwa-icon-<int:size>.png')
+def pwa_icon(size):
+    import struct, zlib
+    from flask import Response, abort
+    if size not in (192,512): abort(404)
+    # Original book mark, centered in the maskable safe zone.
+    rows=[]
+    for y in range(size):
+        row=bytearray()
+        for x in range(size):
+            u,v=x/size,y/size
+            rgb=(18,59,49)
+            if .23<=u<=.77 and .31<=v<=.70:
+                left=u<.5
+                top=.33+.10*(u-.23)/.27 if left else .43-.10*(u-.5)/.27
+                bottom=top+.26
+                if top<=v<=bottom and abs(u-.5)>.012:
+                    rgb=(246,247,243)
+                    if .29<u<.44 or .56<u<.71:
+                        if any(abs(v-top-t)<.007 for t in (.07,.12,.17)):
+                            rgb=(114,158,132)
+            if .475<=u<=.525 and .40<=v<=.69:
+                rgb=(175,129,57)
+            row.extend(rgb)
+        rows.append(b'\x00'+bytes(row))
+    def chunk(kind,payload):
+        return struct.pack('!I',len(payload))+kind+payload+struct.pack('!I',zlib.crc32(kind+payload)&0xffffffff)
+    png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!2I5B',size,size,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(b''.join(rows),9))+chunk(b'IEND',b'')
+    return Response(png,mimetype='image/png')
+
+@app.get('/sw.js')
+def pwa_worker():
+    from flask import Response
+    return Response("""self.addEventListener('install',event=>event.waitUntil(self.skipWaiting()));
+self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch',event=>{
+  const u=new URL(event.request.url);
+  if(event.request.mode!=='navigate'||u.origin!==self.location.origin||!['/','/index.html'].includes(u.pathname)) return;
+  event.respondWith(fetch(event.request).catch(()=>new Response('<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>환일고 도서관</title><body style="font-family:system-ui;background:#f6f7f3;color:#123b31;padding:32px"><h1>환일고 도서관</h1><p>인터넷 연결이 필요합니다. 포인트와 도서 정보를 안전하게 불러오기 위해 온라인에서 다시 접속해 주세요.</p><button onclick="location.reload()">다시 연결</button></body></html>',{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}})));
+});""",mimetype='application/javascript')
+
 @app.get('/health')
 def health():
     with psycopg.connect(DB) as c: c.execute('SELECT 1')
