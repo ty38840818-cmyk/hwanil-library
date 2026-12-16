@@ -204,7 +204,7 @@ def book_cover(item_id,version):
         return fail('사진을 찾을 수 없습니다.',404)
     with psycopg.connect(DB) as c:
         s=load(c)
-        item=next((i for i in s['items'] if i['id']==item_id and i['kind'] in ('popular','new') and i.get('cover_version')==version),None)
+        item=next((i for i in s['items'] if i['id']==item_id and i['kind'] in ('popular','new','required') and i.get('cover_version')==version),None)
         if not item or (not item['active'] and not session(s,'admin')):
             return fail('사진을 찾을 수 없습니다.',404)
         row=c.execute('SELECT image FROM public.library_book_covers WHERE item_id=%s AND version=%s',(item_id,version)).fetchone()
@@ -310,7 +310,7 @@ def change(action):
                 if it['stock']>0: it['stock']-=1
             elif action=='admin/save':
                 k=d.get('kind')
-                if k not in ('event','popular','new','reward'): raise ValueError('항목 유형을 확인해 주세요.')
+                if k not in ('event','popular','new','required','reward'): raise ValueError('항목 유형을 확인해 주세요.')
                 it=dict(kind=k,title=clean(d.get('title'),100),description=clean(d.get('description',''),800,False),detail=clean(d.get('detail',''),100,False),points=number(d.get('points'),1,100000) if k in ('event','reward') else 0,stock=number(d.get('stock'),-1,100000) if k=='reward' else -1,active=int(d.get('active') is True))
                 if d.get('id'):
                     old=next((i for i in s['items'] if i['id']==d['id'] and i['kind']==k),None)
@@ -319,7 +319,7 @@ def change(action):
                 else:
                     old=dict(id=uid(),**it)
                     s['items'].insert(0,old)
-                if k in ('popular','new'):
+                if k in ('popular','new','required'):
                     if upload or d.get('cover_data'):
                         raw=normalize_cover(upload) if upload else cover_bytes(d['cover_data'])
                         # Keep cover storage bounded on the free plan.
@@ -332,7 +332,7 @@ def change(action):
                         c.execute('DELETE FROM public.library_book_covers WHERE item_id=%s',(old['id'],))
                         old.pop('cover_version',None)
             elif action in ('admin/book/visibility','admin/book/delete'):
-                book=next((i for i in s['items'] if i['id']==d.get('id') and i['kind'] in ('popular','new')),None)
+                book=next((i for i in s['items'] if i['id']==d.get('id') and i['kind'] in ('popular','new','required')),None)
                 if not book: return fail('등록된 도서를 찾을 수 없습니다.',404)
                 if action=='admin/book/delete':
                     c.execute('DELETE FROM public.library_book_covers WHERE item_id=%s',(book['id'],))
